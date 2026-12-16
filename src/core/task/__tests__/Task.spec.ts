@@ -53,6 +53,8 @@ import { McpServerManager } from "../../../services/mcp/McpServerManager"
 import { readFileTool } from "../../tools/ReadFileTool"
 import { attemptCompletionTool } from "../../tools/AttemptCompletionTool"
 import { writeToFileTool } from "../../tools/WriteToFileTool"
+import { applyDiffTool } from "../../tools/ApplyDiffTool"
+import { fileExistsAtPath } from "../../../utils/fs"
 import { manageContext } from "../../context-management"
 import * as buildTools from "../build-tools"
 
@@ -253,7 +255,8 @@ vi.mock("../../mentions", () => ({
 	getLatestTerminalOutput: vi.fn(),
 }))
 
-vi.mock("../../../integrations/misc/extract-text", () => ({
+vi.mock("../../../integrations/misc/extract-text", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../../../integrations/misc/extract-text")>()),
 	extractTextFromFile: vi.fn().mockResolvedValue("Mock file content"),
 }))
 
@@ -1588,6 +1591,79 @@ describe("Cline", () => {
 					input: { param: "value" },
 				},
 			])
+		})
+
+		it("sends revised apply_diff failures to the next model request without asking the user to continue", async () => {
+			const task = new Task({
+				provider: mockProvider,
+				apiConfiguration: mockApiConfig,
+				task: "revise a Markdown file",
+				startTask: false,
+				consecutiveMistakeLimit: 3,
+			})
+			const ask = vi.spyOn(task, "ask").mockResolvedValue({ response: "yesButtonClicked" })
+			vi.spyOn(task.diffViewProvider, "reset").mockResolvedValue(undefined)
+			vi.spyOn(getTaskTestAccess(task), "safeEnsureModelFetched").mockResolvedValue(stubModelInfo)
+			const exists = vi.mocked(fileExistsAtPath)
+			const originalExists = exists.getMockImplementation()
+			exists.mockImplementation((target) =>
+				path.basename(target) === "guide.md" ? Promise.resolve(true) : originalExists!(target),
+			)
+			const requestedDiffs = [
+				"missing SEARCH and REPLACE markers",
+				"<<<<<<< SEARCH\nno matching complete line\n=======\nnew wording\n>>>>>>> REPLACE",
+				"<<<<<<< SEARCH\na different mismatching line\n=======\nnew wording\n>>>>>>> REPLACE",
+			]
+			const calls = requestedDiffs.map((diff, index) => ({
+				type: "tool_use" as const,
+				id: `call_diff_${index}`,
+				name: "apply_diff" as const,
+				input: { path: "guide.md", diff },
+			}))
+			task.apiConversationHistory = [{ role: "assistant", content: calls }]
+			const results: Anthropic.ToolResultBlockParam[] = []
+			const handleError = vi.fn(async (_action: string, error: Error) => {
+				throw error
+			})
+			let sentContent: ApiMessage["content"] | undefined
+			const requests = vi.spyOn(task, "attemptApiRequest").mockImplementation(() => {
+				sentContent = task.apiConversationHistory.at(-1)?.content
+				task.requestAbort(false)
+				return asyncStreamFrom<ApiStreamChunk>([])
+			})
+
+			try {
+				for (const call of calls) {
+					await applyDiffTool.handle(
+						task,
+						{
+							type: "tool_use",
+							id: call.id,
+							name: call.name,
+							partial: false,
+							params: {},
+							nativeArgs: call.input,
+						},
+						{
+							toolCallId: call.id,
+							askApproval: vi.fn(),
+							handleError,
+							pushToolResult: (result) => {
+								expect(result).toEqual(expect.stringContaining("Unable to apply diff"))
+								results.push({ type: "tool_result", tool_use_id: call.id, content: String(result) })
+							},
+						},
+					)
+				}
+				expect(results.map(({ tool_use_id }) => tool_use_id)).toEqual(calls.map(({ id }) => id))
+				await expect(task.recursivelyMakeClineRequests(results)).resolves.toBe(true)
+				expect(requests).toHaveBeenCalledTimes(1)
+				expect(sentContent).toEqual(expect.arrayContaining(results))
+				expect(ask.mock.calls.map(([type]) => type)).not.toContain("mistake_limit_reached")
+			} finally {
+				if (originalExists) exists.mockImplementation(originalExists)
+				else exists.mockReset()
+			}
 		})
 
 		it("blocks a truncated write_to_file call instead of executing it (issue #1221)", async () => {

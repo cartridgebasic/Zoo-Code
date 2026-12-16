@@ -87,7 +87,9 @@ export class ApplyDiffTool extends BaseTool<"apply_diff"> {
 			}
 
 			if (!diffResult.success) {
-				task.consecutiveMistakeCount++
+				// Give the model the rejected patch result so it can revise the edit.
+				// Identical calls are still limited by the tool repetition detector.
+				task.didToolFailInCurrentTurn = true
 				const currentCount = (task.consecutiveMistakeCountForApplyDiff.get(relPath) || 0) + 1
 				task.consecutiveMistakeCountForApplyDiff.set(relPath, currentCount)
 				let formattedError = ""
@@ -110,11 +112,12 @@ export class ApplyDiffTool extends BaseTool<"apply_diff"> {
 				}
 
 				if (currentCount >= 2) {
+					formattedError +=
+						"\nNo changes were written. Read the current lines and retry only the affected blocks, or use a different editing tool."
 					await task.say("diff_error", formattedError)
 				}
 
 				task.recordToolError("apply_diff", formattedError)
-
 				pushToolResult(formattedError)
 				return
 			}

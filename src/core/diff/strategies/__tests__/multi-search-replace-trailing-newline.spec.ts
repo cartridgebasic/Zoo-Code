@@ -60,6 +60,41 @@ function test() {
 		}
 	})
 
+	it.each(["\n", "\r\n"])("parses a multi-block patch with %j separators against a CRLF file", async (separator) => {
+		const original = "heading\r\nold first\r\nkeep\r\nold last"
+		const diff = [
+			"<<<<<<< SEARCH",
+			":start_line:2",
+			"-------",
+			"old first",
+			"=======",
+			"new first",
+			">>>>>>> REPLACE",
+			"<<<<<<< SEARCH",
+			":start_line:4",
+			"-------",
+			"old last",
+			"=======",
+			"new last",
+			">>>>>>> REPLACE",
+		].join(separator)
+
+		await expect(strategy.applyDiff(original, diff)).resolves.toMatchObject({
+			success: true,
+			failParts: [],
+			content: "heading\r\nnew first\r\nkeep\r\nnew last",
+		})
+	})
+
+	it("keeps mixed separators when an edit inserts lines", async () => {
+		const original = "heading\nold first\r\nold last\nkeep\r\n"
+		const diff = "<<<<<<< SEARCH\nold first\nold last\n=======\nnew first\nadded\nnew last\n>>>>>>> REPLACE"
+		await expect(strategy.applyDiff(original, diff)).resolves.toMatchObject({
+			success: true,
+			content: "heading\nnew first\r\nadded\r\nnew last\nkeep\r\n",
+		})
+	})
+
 	it("should handle multiple search/replace blocks with trailing newlines", async () => {
 		const originalContent = `function one() {
     return 1;

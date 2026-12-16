@@ -355,7 +355,8 @@ export class MultiSearchReplaceDiffStrategy implements DiffStrategy {
 	): Promise<DiffResult> {
 		// Repair truncated diffs before validation (common with Grok and other models
 		// whose output gets cut off mid-stream, leaving missing ======= and >>>>>>> REPLACE markers)
-		const repairedDiff = this.repairTruncatedDiff(diffContent)
+		// The diff syntax uses LF boundaries internally. Accept CRLF before repairing or parsing markers.
+		const repairedDiff = this.repairTruncatedDiff(diffContent.replace(/\r\n/g, "\n"))
 
 		const validseq = this.validateMarkerSequencing(repairedDiff)
 		if (!validseq.success) {
@@ -408,9 +409,8 @@ export class MultiSearchReplaceDiffStrategy implements DiffStrategy {
 				error: `Invalid diff format - missing required sections\n\nDebug Info:\n- Expected Format: <<<<<<< SEARCH\\n:start_line: start line\\n-------\\n[search content]\\n=======\\n[replace content]\\n>>>>>>> REPLACE\n- Tip: Make sure to include start_line/SEARCH/=======/REPLACE sections with correct markers on new lines`,
 			}
 		}
-		// Detect line ending from original content
-		const lineEnding = originalContent.includes("\r\n") ? "\r\n" : "\n"
 		let resultLines = originalContent.split(/\r?\n/)
+		let lineEndings = [...(originalContent.match(/\r?\n/g) ?? []), ""]
 		let delta = 0
 		const diffResults: DiffResult[] = []
 		let appliedCount = 0
@@ -628,10 +628,21 @@ export class MultiSearchReplaceDiffStrategy implements DiffStrategy {
 			const beforeMatch = resultLines.slice(0, matchIndex)
 			const afterMatch = resultLines.slice(matchIndex + searchLines.length)
 			resultLines = [...beforeMatch, ...indentedReplaceLines, ...afterMatch]
+
+			// Preserve the outgoing separator of the edited range and each untouched line.
+			const afterIndex = matchIndex + searchLines.length
+			const nearbyEnding = lineEndings[matchIndex] || lineEndings[matchIndex - 1] || "\n"
+			const replacementEndings = indentedReplaceLines.map((_, index) => {
+				if (index === indentedReplaceLines.length - 1) return lineEndings[afterIndex - 1]
+				return index < searchLines.length - 1 ? lineEndings[matchIndex + index] : nearbyEnding
+			})
+			lineEndings = [...lineEndings.slice(0, matchIndex), ...replacementEndings, ...lineEndings.slice(afterIndex)]
 			delta = delta - matchedLines.length + replaceLines.length
 			appliedCount++
 		}
-		const finalContent = resultLines.join(lineEnding)
+		const finalContent = resultLines
+			.map((line, index) => line + (index < resultLines.length - 1 ? lineEndings[index] : ""))
+			.join("")
 		if (appliedCount === 0) {
 			return {
 				success: false,

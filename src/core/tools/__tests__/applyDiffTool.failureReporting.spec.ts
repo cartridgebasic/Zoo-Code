@@ -151,6 +151,20 @@ describe("ApplyDiffTool failure reporting", () => {
 	}
 
 	describe("failure accumulation and rendering", () => {
+		it("returns revised patch failures to the model without exhausting the general mistake budget", async () => {
+			mockTask.consecutiveMistakeCount = 2
+			for (const reason of ["malformed marker", "first mismatch", "second mismatch"]) {
+				mockTask.didToolFailInCurrentTurn = false
+				const result = await runApplyDiff({ success: false, error: reason }, 1)
+				expect(result).toContain(reason)
+				expect(mockTask.didToolFailInCurrentTurn).toBe(true)
+			}
+			expect(pushedResult).toContain("use a different editing tool")
+			expect(mockTask.consecutiveMistakeCountForApplyDiff.get(testFilePath)).toBe(3)
+			expect(mockTask.consecutiveMistakeCount).toBe(2)
+			expect(mockAskApproval).not.toHaveBeenCalled()
+		})
+
 		it("reports every failed block, not just the last one", async () => {
 			const output = await runApplyDiff({ success: false, failParts: makeFailureSet(2) }, 2)
 
