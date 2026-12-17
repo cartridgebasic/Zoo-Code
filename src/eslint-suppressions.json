@@ -996,7 +996,7 @@
 	},
 	"services/code-index/__tests__/manager.spec.ts": {
 		"@typescript-eslint/no-explicit-any": {
-			"count": 84
+			"count": 83
 		}
 	},
 	"services/code-index/__tests__/orchestrator.spec.ts": {
@@ -1084,11 +1084,6 @@
 			"count": 2
 		}
 	},
-	"services/code-index/orchestrator.ts": {
-		"@typescript-eslint/no-explicit-any": {
-			"count": 2
-		}
-	},
 	"services/code-index/processors/__tests__/file-watcher.spec.ts": {
 		"@typescript-eslint/no-explicit-any": {
 			"count": 24
@@ -1107,11 +1102,6 @@
 	"services/code-index/processors/file-watcher.ts": {
 		"@typescript-eslint/no-explicit-any": {
 			"count": 2
-		}
-	},
-	"services/code-index/processors/scanner.ts": {
-		"@typescript-eslint/no-explicit-any": {
-			"count": 1
 		}
 	},
 	"services/code-index/semble/__tests__/provider.spec.ts": {

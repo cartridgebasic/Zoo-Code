@@ -16,6 +16,7 @@ export class CodeIndexSearchService {
 		private readonly stateManager: CodeIndexStateManager,
 		private readonly embedder: IEmbedder,
 		private readonly vectorStore: IVectorStore,
+		private readonly ownsState: () => boolean = () => true,
 	) {}
 
 	/**
@@ -43,6 +44,7 @@ export class CodeIndexSearchService {
 		try {
 			// Generate embedding for query
 			const embeddingResponse = await this.embedder.createEmbeddings([query])
+			if (!this.ownsState()) return []
 			const vector = embeddingResponse?.embeddings[0]
 			if (!vector) {
 				throw new Error("Failed to generate embedding for query.")
@@ -58,6 +60,7 @@ export class CodeIndexSearchService {
 			const results = await this.vectorStore.search(vector, normalizedPrefix, minScore, maxResults)
 			return results
 		} catch (error) {
+			if (!this.ownsState()) return []
 			console.error("[CodeIndexSearchService] Error during search:", error)
 			this.stateManager.setSystemState("Error", `Search failed: ${(error as Error).message}`)
 

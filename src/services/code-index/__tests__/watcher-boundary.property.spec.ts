@@ -4,7 +4,7 @@ import { FileWatcher } from "../processors/file-watcher"
 import { CodeIndexOrchestrator } from "../orchestrator"
 import { CodeIndexStateManager } from "../state-manager"
 import type { CodeIndexConfigManager } from "../config-manager"
-import type { CacheManager } from "../cache-manager"
+import { CacheManager } from "../cache-manager"
 import type { DirectoryScanner } from "../processors"
 import type { FileProcessingResult, IVectorStore } from "../interfaces"
 import { TelemetryService } from "@roo-code/telemetry"
@@ -14,7 +14,9 @@ vi.mock("../processors/parser", () => ({ codeParser: {} }))
 vi.mock("../processors/file-preparation", () => ({ FilePreparation: class {} }))
 vi.mock("../../../core/ignore/RooIgnoreController", () => ({
 	RooIgnoreController: class {
-		async initialize() {}
+		initialize() {
+			return Promise.resolve()
+		}
 		hasUnloadedRulesForDirectory() {
 			return false
 		}
@@ -43,6 +45,7 @@ vi.mock("vscode", () => {
 	return {
 		EventEmitter,
 		RelativePattern: class {},
+		Uri: { joinPath: (_base: vscode.Uri, file: string) => makeUri(file) },
 		workspace: {
 			createFileSystemWatcher: () => ({
 				onDidCreate: vi.fn(),
@@ -57,7 +60,9 @@ vi.mock("vscode", () => {
 function setup() {
 	// These doubles provide only the members used by watcher startup and the no-upsert batches below.
 	const config = { isFeatureConfigured: true } as CodeIndexConfigManager
-	const cache = {} as CacheManager
+	const context = { globalStorageUri: makeUri("/storage") } as vscode.ExtensionContext
+	const cache = new CacheManager(context, "/workspace")
+	vi.spyOn(cache, "deleteHash").mockImplementation(() => {})
 	const store = {
 		initialize: vi.fn<IVectorStore["initialize"]>(),
 		upsertPoints: vi.fn<IVectorStore["upsertPoints"]>(),
@@ -72,7 +77,6 @@ function setup() {
 		markIndexingIncomplete: vi.fn<IVectorStore["markIndexingIncomplete"]>(),
 	} satisfies IVectorStore
 	const scanner = {} as DirectoryScanner
-	const context = {} as vscode.ExtensionContext
 	const watcher = new FileWatcher("/workspace", context, cache, undefined, store, undefined, undefined, 60)
 	const state = new CodeIndexStateManager()
 	const orchestrator = new CodeIndexOrchestrator(config, state, "/workspace", cache, store, scanner, watcher)
@@ -97,7 +101,7 @@ describe("watcher source-to-state properties", () => {
 		"keeps trips visible and rejects later work for %j",
 		async (history) => {
 			const { watcher, state, orchestrator, prepare } = setup()
-			await orchestrator["_startWatcher"]()
+			await orchestrator["_startWatcher"](new AbortController().signal)
 			let failures = 0
 			let open = false
 			try {
@@ -124,7 +128,7 @@ describe("watcher source-to-state properties", () => {
 					}
 				}
 				// A new subscription resets both the producer and consumer breaker state.
-				await orchestrator["_startWatcher"]()
+				await orchestrator["_startWatcher"](new AbortController().signal)
 				prepare.mockImplementation(async (path) => ({
 					path,
 					status: "local_error",
@@ -166,7 +170,7 @@ describe("watcher failure-source properties", () => {
 			const { watcher, state, orchestrator, prepare, store } = setup()
 			const capture = vi.mocked(TelemetryService.instance.captureEvent)
 			capture.mockClear()
-			await orchestrator["_startWatcher"]()
+			await orchestrator["_startWatcher"](new AbortController().signal)
 			let failures = 0
 			let open = false
 			try {

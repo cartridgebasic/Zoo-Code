@@ -1,3 +1,4 @@
+import { deferred } from "../../../test-utils/deferred"
 import { describe, it, expect, beforeEach, vi } from "vitest"
 import { CodeIndexOrchestrator } from "../orchestrator"
 import { TelemetryService } from "@roo-code/telemetry"
@@ -94,6 +95,7 @@ describe("CodeIndexOrchestrator - error path cleanup gating", () => {
 			markIndexingIncomplete: vi.fn(),
 			markIndexingComplete: vi.fn(),
 			clearCollection: vi.fn().mockResolvedValue(undefined),
+			deleteCollection: vi.fn().mockResolvedValue(undefined),
 		}
 
 		scanner = {
@@ -107,6 +109,157 @@ describe("CodeIndexOrchestrator - error path cleanup gating", () => {
 			onDidFinishBatchProcessing: vi.fn().mockReturnValue({ dispose: vi.fn() }),
 			dispose: vi.fn(),
 		}
+	})
+
+	it("resets stale local hashes when a collection is created after stop", async () => {
+		const started = deferred<void>()
+		const created = deferred<boolean>()
+		vectorStore.initialize.mockImplementationOnce(() => {
+			started.resolve()
+			return created.promise
+		})
+		const owner = new CodeIndexOrchestrator(
+			configManager,
+			stateManager,
+			workspacePath,
+			cacheManager,
+			vectorStore,
+			scanner,
+			fileWatcher,
+		)
+		const start = owner.startIndexing()
+		await started.promise
+		owner.stopIndexing()
+		created.resolve(true)
+		await start
+		expect(cacheManager.clearCacheFile).toHaveBeenCalledOnce()
+		expect(scanner.scanDirectory).not.toHaveBeenCalled()
+		expect(stateManager.state).toBe("Standby")
+	})
+
+	it("discards a newly created collection if its initial cache reset fails", async () => {
+		vectorStore.initialize.mockResolvedValueOnce(true)
+		cacheManager.clearCacheFile.mockRejectedValueOnce(new Error("failed to persist cache reset"))
+		const owner = new CodeIndexOrchestrator(
+			configManager,
+			stateManager,
+			workspacePath,
+			cacheManager,
+			vectorStore,
+			scanner,
+			fileWatcher,
+		)
+		await owner.startIndexing()
+		expect(vectorStore.deleteCollection).toHaveBeenCalledOnce()
+		expect(vectorStore.clearCollection).not.toHaveBeenCalled()
+		expect(cacheManager.clearCacheFile).toHaveBeenCalledTimes(2)
+		expect(scanner.scanDirectory).not.toHaveBeenCalled()
+		expect(stateManager.state).toBe("Error")
+	})
+
+	it.each(["vector", "cache"] as const)("reports %s failures during a clear", async (failure) => {
+		const error = new Error("unable to clear")
+		if (failure === "vector") vectorStore.deleteCollection.mockRejectedValueOnce(error)
+		else cacheManager.clearCacheFile.mockRejectedValueOnce(error)
+		const owner = new CodeIndexOrchestrator(
+			configManager,
+			stateManager,
+			workspacePath,
+			cacheManager,
+			vectorStore,
+			scanner,
+			fileWatcher,
+		)
+		await expect(owner.clearIndexData()).rejects.toBe(error)
+		expect(stateManager.state).toBe("Error")
+		expect(cacheManager.clearCacheFile).toHaveBeenCalledTimes(failure === "vector" ? 0 : 1)
+		await expect(owner.clearIndexData()).resolves.toBeUndefined()
+		expect(stateManager.state).toBe("Standby")
+	})
+
+	it("rejects a queued clear when the service no longer owns the writer", async () => {
+		const started = deferred<void>()
+		const finish = deferred<boolean>()
+		vectorStore.initialize.mockImplementationOnce(() => {
+			started.resolve()
+			return finish.promise
+		})
+		let ownsState = true
+		const owner = new CodeIndexOrchestrator(
+			configManager,
+			stateManager,
+			workspacePath,
+			cacheManager,
+			vectorStore,
+			scanner,
+			fileWatcher,
+			() => ownsState,
+		)
+		const start = owner.startIndexing()
+		await started.promise
+		const clearing = expect(owner.clearIndexData()).rejects.toThrow("Retry clearing the index")
+		ownsState = false
+		finish.resolve(false)
+		await Promise.all([start, clearing])
+		expect(vectorStore.deleteCollection).not.toHaveBeenCalled()
+		expect(cacheManager.clearCacheFile).not.toHaveBeenCalled()
+	})
+
+	it("drains a retired scan without publishing progress or readiness into its replacement", async () => {
+		const scanStarted = deferred<void>()
+		const finishScan = deferred<void>()
+		const replacementInitialize = vi.fn().mockResolvedValue(false)
+		const replacementVector = { ...vectorStore, initialize: replacementInitialize }
+		const stats = { stats: { processed: 0, skipped: 0 }, totalBlockCount: 0 }
+		vectorStore.initialize.mockResolvedValue(false)
+		vectorStore.hasIndexedData.mockResolvedValue(true)
+		scanner.scanDirectory
+			.mockImplementationOnce(
+				async (_root: string, _onError: (error: Error) => void, reportIndexed: (count: number) => void) => {
+					scanStarted.resolve()
+					await finishScan.promise
+					reportIndexed(1)
+					return stats
+				},
+			)
+			.mockResolvedValue(stats)
+		let ownsState = true
+		const old = new CodeIndexOrchestrator(
+			configManager,
+			stateManager,
+			workspacePath,
+			cacheManager,
+			vectorStore,
+			scanner,
+			fileWatcher,
+			() => ownsState,
+		)
+		const replacement = new CodeIndexOrchestrator(
+			configManager,
+			stateManager,
+			workspacePath,
+			cacheManager,
+			replacementVector,
+			scanner,
+			fileWatcher,
+		)
+		const first = old.startIndexing()
+		await scanStarted.promise
+		ownsState = false
+		old.stopIndexing()
+		stateManager.setSystemState("Standby")
+		stateManager.setSystemState.mockClear()
+		const second = replacement.startIndexing()
+		await new Promise<void>((resolve) => setImmediate(resolve))
+		expect(replacementInitialize).not.toHaveBeenCalled()
+		finishScan.resolve()
+		await Promise.all([first, second])
+		expect(replacementInitialize).toHaveBeenCalledOnce()
+		expect(stateManager.reportBlockIndexingProgress).not.toHaveBeenCalled()
+		expect(stateManager.setSystemState.mock.calls.map(([state]: [string, ...unknown[]]) => state)).not.toContain(
+			"Standby",
+		)
+		expect(stateManager.state).toBe("Indexed")
 	})
 
 	it.each([false, true])(
@@ -373,6 +526,27 @@ describe("CodeIndexOrchestrator - error path cleanup gating", () => {
 			"Services ready. Starting workspace scan...",
 		)
 		expect(stateManager.setSystemState).not.toHaveBeenCalledWith("Indexed", expect.any(String))
+	})
+
+	it("reports the fallback message when the scan rejects with a non-Error value", async () => {
+		vectorStore.initialize.mockResolvedValue(false)
+		vectorStore.hasIndexedData.mockResolvedValue(true)
+		scanner.scanDirectory.mockRejectedValue("unexpected rejection")
+		const orchestrator = new CodeIndexOrchestrator(
+			configManager,
+			stateManager,
+			workspacePath,
+			cacheManager,
+			vectorStore,
+			scanner,
+			fileWatcher,
+		)
+		await orchestrator.startIndexing()
+		expect(stateManager.setSystemState).toHaveBeenLastCalledWith(
+			"Error",
+			"Failed during initial scan: embeddings:orchestrator.unknownError",
+		)
+		expect(vectorStore.markIndexingComplete).not.toHaveBeenCalled()
 	})
 
 	it("collects batch errors from full scan and transitions to Error when all blocks fail", async () => {

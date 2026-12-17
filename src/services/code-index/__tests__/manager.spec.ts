@@ -1,7 +1,10 @@
+import fs from "fs/promises"
 import { RooIgnoreController } from "../../../core/ignore/RooIgnoreController"
-import { deferred } from "../../../test-utils/deferred"
 import { ContextProxy } from "../../../core/config/ContextProxy"
+import { deferred } from "../../../test-utils/deferred"
 import { makeExtensionContext } from "../../../test-utils/vscode"
+import type { IEmbedder, IVectorStore } from "../interfaces"
+import { CacheManager } from "../cache-manager"
 import { CodeIndexManager } from "../manager"
 import { CodeIndexManagerRegistry } from "../code-index-manager-registry"
 import { CodeIndexServiceFactory } from "../service-factory"
@@ -82,7 +85,7 @@ vi.mock("../../../utils/path", () => {
 // Mock fs/promises for RooIgnoreController
 vi.mock("fs/promises", () => ({
 	default: {
-		readFile: vi.fn().mockRejectedValue(new Error("File not found")), // Simulate no .gitignore/.rooignore
+		readFile: vi.fn().mockRejectedValue(Object.assign(new Error("File not found"), { code: "ENOENT" })),
 	},
 }))
 
@@ -400,16 +403,16 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 				return mockServiceFactoryInstance as any
 			})
 
-			// Mock the methods that would be called during restart
-			const recreateServicesSpy = vi.spyOn(manager as any, "_recreateServices")
+			const start = vi.spyOn(CodeIndexOrchestrator.prototype, "startIndexing").mockResolvedValueOnce(undefined)
+			try {
+				await manager.handleSettingsChange()
 
-			await manager.handleSettingsChange()
-
-			// Verify that the restart sequence was called
-			expect(mockConfigManager.loadConfiguration).toHaveBeenCalled()
-			// _recreateServices should be called when requiresRestart is true
-			expect(recreateServicesSpy).toHaveBeenCalled()
-			// Note: startIndexing is NOT called by handleSettingsChange - it's only called by initialize()
+				expect(mockConfigManager.loadConfiguration).toHaveBeenCalled()
+				expect(mockServiceFactoryInstance.createServices).toHaveBeenCalledOnce()
+				expect(start).toHaveBeenCalledOnce()
+			} finally {
+				start.mockRestore()
+			}
 		})
 
 		it("should handle case when config manager is not set", async () => {
@@ -480,31 +483,209 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 			;(manager as any)._configManager = mockConfigManager
 		})
 
-		it("disposes a pending rule controller when a newer build replaces it", async () => {
-			const firstStarted = deferred<void>()
-			const firstRead = deferred<void>()
-			const initialize = vi.spyOn(RooIgnoreController.prototype, "initialize")
-			initialize.mockImplementationOnce(() => {
-				firstStarted.resolve()
-				return firstRead.promise
+		it("disposes ignore controllers when services are recreated or the manager closes", async () => {
+			await manager["_recreateServices"]()
+			const first = manager["_rooIgnoreController"]
+			if (!first) throw new Error("Expected a configured ignore controller")
+			const disposeFirst = vi.spyOn(first, "dispose")
+
+			await manager["_recreateServices"]()
+
+			expect(disposeFirst).toHaveBeenCalledOnce()
+			const second = manager["_rooIgnoreController"]
+			if (!second || first === second) throw new Error("Expected a fresh ignore controller")
+			const disposeSecond = vi.spyOn(second, "dispose")
+			manager.dispose()
+			expect(disposeSecond).toHaveBeenCalledOnce()
+		})
+
+		it("publishes only the newest recreation when gitignore reads overlap", async () => {
+			let finishRead!: (content: string) => void
+			vi.mocked(fs.readFile).mockReturnValueOnce(
+				new Promise((resolve) => {
+					finishRead = resolve
+				}),
+			)
+
+			const stale = manager["_recreateServices"]()
+			await expect(manager["_recreateServices"]()).resolves.toBe(true)
+			const currentController = manager["_rooIgnoreController"]
+			expect(currentController).toBeInstanceOf(RooIgnoreController)
+
+			finishRead("")
+			await expect(stale).resolves.toBe(false)
+			expect(mockServiceFactoryInstance.createServices).toHaveBeenCalledOnce()
+			expect(manager["_rooIgnoreController"]).toBe(currentController)
+		})
+
+		it.each([false, true])("discards retired search results and errors (failure: %s)", async (fails) => {
+			const ready = deferred<void>()
+			const embedding = deferred<Awaited<ReturnType<IEmbedder["createEmbeddings"]>>>()
+			const firstEmbedding = vi.fn<IEmbedder["createEmbeddings"]>(() => {
+				ready.resolve()
+				return embedding.promise
 			})
+			const currentError = new Error("current embedding failed")
+			const currentEmbedding = vi.fn<IEmbedder["createEmbeddings"]>().mockRejectedValue(currentError)
+			const search = vi.fn<IVectorStore["search"]>().mockResolvedValue([{ id: 1, score: 0.8 }])
+			const services = mockServiceFactoryInstance.createServices()
+			mockServiceFactoryInstance.createServices
+				.mockReturnValueOnce({
+					...services,
+					embedder: { createEmbeddings: firstEmbedding },
+					vectorStore: { search },
+				})
+				.mockReturnValueOnce({
+					...services,
+					embedder: { createEmbeddings: currentEmbedding },
+					vectorStore: { search },
+				})
+			const initializeCache = vi.spyOn(CacheManager.prototype, "initialize").mockResolvedValue(undefined)
+			const start = vi.spyOn(CodeIndexOrchestrator.prototype, "startIndexing").mockResolvedValue(undefined)
 			try {
-				const old = manager["_recreateServices"]()
-				await firstStarted.promise
-				const stale = manager["ignoreController"]!
-				const dispose = vi.spyOn(stale, "dispose")
-				await expect(manager["_recreateServices"]()).resolves.toBe(true)
-				const current = manager["ignoreController"]
-				expect(current).toBeInstanceOf(RooIgnoreController)
-				expect(current).not.toBe(stale)
-				expect(dispose).toHaveBeenCalledOnce()
-				firstRead.resolve()
-				await expect(old).resolves.toBe(false)
-				expect(mockServiceFactoryInstance.createServices).toHaveBeenCalledOnce()
-				expect(manager["ignoreController"]).toBe(current)
+				await manager.initialize(new ContextProxy(makeExtensionContext()))
 			} finally {
-				firstRead.resolve()
+				initializeCache.mockRestore()
+				start.mockRestore()
+			}
+			const state = manager["_stateManager"]
+			const status = vi.spyOn(state, "getCurrentStatus")
+			status.mockReturnValue({ ...state.getCurrentStatus(), systemStatus: "Indexed" })
+			const response = manager.searchIndex("original")
+			await ready.promise
+			await manager["_recreateServices"]()
+			vi.mocked(state.setSystemState).mockClear()
+			if (fails) embedding.reject(new Error("retired embedding failed"))
+			else embedding.resolve({ embeddings: [[1]], usage: { promptTokens: 0, totalTokens: 0 } })
+			await expect(response).resolves.toEqual([])
+			expect(search).not.toHaveBeenCalled()
+			expect(state.setSystemState).not.toHaveBeenCalled()
+			await expect(manager.searchIndex("current")).rejects.toThrow(currentError)
+			expect(state.setSystemState).toHaveBeenCalledExactlyOnceWith(
+				"Error",
+				"Search failed: current embedding failed",
+			)
+		})
+
+		it("rebuilds from the new settings when indexing is re-enabled", async () => {
+			const config = manager["_configManager"]!
+			const loaded = {
+				configSnapshot: { enabled: true, configured: true, embedderProvider: providerIdentifiers.openai },
+				currentConfig: config.getConfig(),
+			}
+			vi.mocked(config.loadConfiguration)
+				.mockResolvedValueOnce({ ...loaded, requiresRestart: false })
+				.mockResolvedValueOnce({ ...loaded, requiresRestart: true })
+				.mockResolvedValueOnce({ ...loaded, requiresRestart: false })
+			const initializeCache = vi.spyOn(CacheManager.prototype, "initialize").mockResolvedValue(undefined)
+			const start = vi.spyOn(CodeIndexOrchestrator.prototype, "startIndexing").mockResolvedValue(undefined)
+			try {
+				const context = new ContextProxy(makeExtensionContext())
+				await manager.initialize(context)
+				const original = manager["_orchestrator"]
+				expect(start.mock.contexts).toEqual([original])
+
+				await manager.setWorkspaceEnabled(false)
+				await manager.handleSettingsChange()
+				expect(start.mock.contexts).toEqual([original])
+				await expect(manager.searchIndex("search disabled workspace")).resolves.toEqual([])
+
+				await manager.setWorkspaceEnabled(true)
+				await expect(manager.searchIndex("search before rebuild")).resolves.toEqual([])
+				await manager.initialize(context)
+				const replacement = manager["_orchestrator"]
+				expect(replacement).toBeInstanceOf(CodeIndexOrchestrator)
+				expect(replacement).not.toBe(original)
+				expect(start.mock.contexts).toEqual([original, replacement])
+				expect(mockServiceFactoryInstance.createServices).toHaveBeenCalledTimes(2)
+			} finally {
+				initializeCache.mockRestore()
+				start.mockRestore()
+			}
+		})
+
+		it("does not publish services when recovery invalidates an in-flight rebuild", async () => {
+			let finish!: () => void
+			const paused = new Promise<void>((resolve) => {
+				finish = resolve
+			})
+			const initializeRules = vi.spyOn(RooIgnoreController.prototype, "initialize").mockReturnValueOnce(paused)
+			try {
+				const rebuilding = manager["_recreateServices"]()
+				await vi.waitFor(() => expect(initializeRules).toHaveBeenCalledOnce())
+				await manager.recoverFromError()
+				finish()
+				await expect(rebuilding).resolves.toBe(false)
+				expect(mockServiceFactoryInstance.createServices).not.toHaveBeenCalled()
+				expect(manager["_orchestrator"]).toBeUndefined()
+				expect(manager["_rooIgnoreController"]).toBeUndefined()
+			} finally {
+				finish()
+				initializeRules.mockRestore()
+			}
+		})
+
+		it("starts replacement services once when settings supersede initialization", async () => {
+			const config = manager["_configManager"]!
+			const loaded = {
+				configSnapshot: { enabled: true, configured: true, embedderProvider: providerIdentifiers.openai },
+				currentConfig: config.getConfig(),
+			}
+			vi.mocked(config.loadConfiguration)
+				.mockResolvedValueOnce({ ...loaded, requiresRestart: false })
+				.mockResolvedValueOnce({ ...loaded, requiresRestart: true })
+			let finishRead!: (content: string) => void
+			const read = vi.mocked(fs.readFile)
+			read.mockClear()
+			read.mockReturnValueOnce(
+				new Promise((resolve) => {
+					finishRead = resolve
+				}),
+			)
+			const loadCache = vi.spyOn(CacheManager.prototype, "initialize").mockResolvedValueOnce(undefined)
+			const start = vi.spyOn(CodeIndexOrchestrator.prototype, "startIndexing").mockResolvedValue(undefined)
+			try {
+				const initialization = manager.initialize(new ContextProxy(makeExtensionContext()))
+				await vi.waitFor(() => expect(read).toHaveBeenCalledOnce())
+				await manager.handleSettingsChange()
+				expect(start).toHaveBeenCalledOnce()
+				expect(start.mock.contexts[0]).toBe(manager["_orchestrator"])
+
+				finishRead("")
+				await initialization
+				expect(start).toHaveBeenCalledOnce()
+				expect(loadCache).toHaveBeenCalledOnce()
+				expect(mockServiceFactoryInstance.createServices).toHaveBeenCalledOnce()
+			} finally {
+				loadCache.mockRestore()
+				start.mockRestore()
+			}
+		})
+
+		it("does not publish or start services when the manager closes during ignore initialization", async () => {
+			let finishInitialization!: () => void
+			const initialize = vi.spyOn(RooIgnoreController.prototype, "initialize").mockReturnValueOnce(
+				new Promise<void>((resolve) => {
+					finishInitialization = resolve
+				}),
+			)
+			const loadCache = vi.spyOn(CacheManager.prototype, "initialize").mockResolvedValueOnce(undefined)
+			const start = vi.spyOn(CodeIndexOrchestrator.prototype, "startIndexing")
+			try {
+				const initialization = manager.initialize(new ContextProxy(makeExtensionContext()))
+				await vi.waitFor(() => expect(initialize).toHaveBeenCalledOnce())
+				manager.dispose()
+				finishInitialization()
+
+				await expect(initialization).resolves.toEqual({ requiresRestart: false })
+				expect(mockServiceFactoryInstance.createServices).not.toHaveBeenCalled()
+				expect(manager["_rooIgnoreController"]).toBeUndefined()
+				expect(manager["_orchestrator"]).toBeUndefined()
+				expect(start).not.toHaveBeenCalled()
+			} finally {
 				initialize.mockRestore()
+				loadCache.mockRestore()
+				start.mockRestore()
 			}
 		})
 
@@ -531,6 +712,7 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 
 			// Act & Assert - should throw the error
 			await expect((manager as any)._recreateServices()).rejects.toThrow("Invalid configuration")
+			expect(manager["_rooIgnoreController"]).toBeUndefined()
 
 			// Should not attempt validation if embedder creation fails
 			expect(mockServiceFactoryInstance.validateEmbedder).not.toHaveBeenCalled()
@@ -587,7 +769,7 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 		it("stops the watcher before clearing its owner and accepts recovery without an owner", async () => {
 			const orchestrator = manager["_orchestrator"]!
 			const ownersAtStop: Array<CodeIndexOrchestrator | undefined> = []
-			const stop = vi.spyOn(orchestrator, "stopWatcher").mockImplementation(() => {
+			const stop = vi.spyOn(orchestrator, "stopIndexing").mockImplementation(() => {
 				ownersAtStop.push(manager["_orchestrator"])
 			})
 			await manager.recoverFromError()
@@ -600,7 +782,7 @@ describe("CodeIndexManager - handleSettingsChange regression", () => {
 		it("clears service references and releases the recovery guard when stopping the watcher throws", async () => {
 			const error = new Error("Watcher disposal failed")
 			const orchestrator = manager["_orchestrator"]!
-			const stop = vi.spyOn(orchestrator, "stopWatcher").mockImplementation(() => {
+			const stop = vi.spyOn(orchestrator, "stopIndexing").mockImplementation(() => {
 				throw error
 			})
 			const log = vi.spyOn(console, "error").mockImplementation(() => {})

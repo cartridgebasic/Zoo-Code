@@ -7246,6 +7246,9 @@ describe("webviewMessageHandler no-floating-promises coverage", () => {
 			type: "indexCleared",
 			values: { success: false, error: "clear failed" },
 		})
+		expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
+			"Could not clear the code index. Retry from the code index panel.",
+		)
 	})
 
 	it("covers changed marketplace error and removal responses", async () => {

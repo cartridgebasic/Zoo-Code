@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest"
 import { SembleProvider } from "../provider"
 import { SEMBLE_DEFAULTS } from "../types"
 
+import { deferred } from "../../../../test-utils/deferred"
 import { clearAllMocks } from "../../../../test-utils/reset"
 
 // Mock SembleCLI - use a shared mock instance
@@ -105,6 +106,28 @@ describe("SembleProvider", () => {
 	})
 
 	describe("initialize", () => {
+		it.each([false, true])("discards validation from a retired provider (failure: %s)", async (fails) => {
+			let active = true
+			const old = new SembleProvider("/workspace", mockContext, mockStateManager, { isCurrent: () => active })
+			const started = deferred<void>()
+			const validation = deferred<{ installed: boolean; error?: string }>()
+			mockCli.checkInstalled.mockImplementationOnce(() => {
+				started.resolve()
+				return validation.promise
+			})
+			const oldStart = old.startIndexing()
+			await started.promise
+			active = false
+			old.dispose()
+			mockCli.checkInstalled.mockResolvedValueOnce({ installed: true })
+			await provider.initialize()
+			mockStateManager.setSystemState.mockClear()
+			validation.resolve({ installed: !fails, error: fails ? "validation failed" : undefined })
+			await oldStart
+			expect(mockStateManager.setSystemState).not.toHaveBeenCalled()
+			expect(provider.state).toBe("Indexed")
+		})
+
 		it("should auto-download and set state to Indexed when semble works", async () => {
 			mockCli.checkInstalled.mockResolvedValue({ installed: true })
 

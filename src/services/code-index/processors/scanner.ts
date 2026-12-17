@@ -12,7 +12,7 @@ import { createHash } from "crypto"
 import { v5 as uuidv5 } from "uuid"
 import pLimit from "p-limit"
 import { Mutex } from "async-mutex"
-import { CacheManager } from "../cache-manager"
+import { CacheManager, PENDING_INDEX_HASH } from "../cache-manager"
 import { t } from "../../../i18n"
 import {
 	QDRANT_CODE_BLOCK_NAMESPACE,
@@ -30,6 +30,8 @@ import { TelemetryService } from "@roo-code/telemetry"
 import { TelemetryEventName } from "@roo-code/types"
 import { sanitizeErrorMessage } from "../shared/validation-helpers"
 import { Package } from "../../../shared/package"
+
+type ScannedFile = { path: string; hash: string; blocks: CodeBlock[] }
 
 export class DirectoryScanner implements IDirectoryScanner {
 	private readonly batchSegmentThreshold: number
@@ -117,224 +119,81 @@ export class DirectoryScanner implements IDirectoryScanner {
 		let processedCount = 0
 		let skippedCount = 0
 
-		// Initialize parallel processing tools
-		const parseLimiter = pLimit(PARSING_CONCURRENCY) // Concurrency for file parsing
-		const batchLimiter = pLimit(BATCH_PROCESSING_CONCURRENCY) // Concurrency for batch processing
+		const parseLimiter = pLimit(PARSING_CONCURRENCY)
+		const batchLimiter = pLimit(BATCH_PROCESSING_CONCURRENCY)
 		const mutex = new Mutex()
-
-		// Shared batch accumulators (protected by mutex)
-		let currentBatchBlocks: CodeBlock[] = []
-		let currentBatchTexts: string[] = []
-		let currentBatchFileInfos: { filePath: string; fileHash: string; isNew: boolean }[] = []
-		const activeBatchPromises = new Set<Promise<void>>()
-		let pendingBatchCount = 0
-
-		// Initialize block counter
+		const pending = new Set<Promise<void>>()
+		let files: ScannedFile[] = []
+		let queuedBlocks = 0
 		let totalBlockCount = 0
+		const enqueue = async (file?: ScannedFile) => {
+			await mutex.runExclusive(async () => {
+				if (file) {
+					files.push(file)
+					queuedBlocks += Math.max(1, file.blocks.length)
+				}
+				if (file && queuedBlocks < this.batchSegmentThreshold) return
+				while (!signal?.aborted && pending.size >= MAX_PENDING_BATCHES) await Promise.race(pending)
+				if (signal?.aborted || files.length === 0) return
+				const batch = files
+				files = []
+				queuedBlocks = 0
+				const writing = batchLimiter(() =>
+					this.processBatch(batch, scanWorkspace, signal, onError, onBlocksIndexed),
+				)
+				pending.add(writing)
+				void writing.then(
+					() => pending.delete(writing),
+					() => {},
+				)
+			})
+		}
 
-		// Process all files in parallel with concurrency control
-		const parsePromises = supportedPaths.map((filePath) =>
+		const parses = supportedPaths.map((filePath) =>
 			parseLimiter(async () => {
-				// Check abort signal before processing each file
 				if (signal?.aborted) return
-
+				let file: ScannedFile
 				try {
-					// Check file size
 					const stats = await stat(filePath)
+					if (signal?.aborted) return
 					if (stats.size > MAX_FILE_SIZE_BYTES) {
 						eligibleFiles.delete(filePath)
-						skippedCount++ // Skip large files
-						return
-					}
-
-					// Read file content
-					const content = await vscode.workspace.fs
-						.readFile(vscode.Uri.file(filePath))
-						.then((buffer) => Buffer.from(buffer).toString("utf-8"))
-
-					// Calculate current hash
-					const currentFileHash = createHash("sha256").update(content).digest("hex")
-
-					// Check against cache
-					const cachedFileHash = this.cacheManager.getHash(filePath)
-					const isNewFile = !cachedFileHash
-					if (cachedFileHash === currentFileHash) {
-						// File is unchanged
 						skippedCount++
 						return
 					}
-
-					// File is new or changed - parse it using the injected parser function
-					const blocks = await this.codeParser.parseFile(filePath, { content, fileHash: currentFileHash })
-					const fileBlockCount = blocks.length
-					onFileParsed?.(fileBlockCount)
-					processedCount++
-
-					// Process embeddings if configured
-					if (this.embedder && this.qdrantClient && blocks.length > 0) {
-						// Add to batch accumulators
-						let addedBlocksFromFile = false
-						for (const block of blocks) {
-							const trimmedContent = block.content.trim()
-							if (trimmedContent) {
-								const release = await mutex.acquire()
-								try {
-									currentBatchBlocks.push(block)
-									currentBatchTexts.push(trimmedContent)
-									addedBlocksFromFile = true
-
-									// Check if batch threshold is met
-									// Check abort signal before dispatching batch
-									if (signal?.aborted) {
-										throw new DOMException("Indexing aborted", "AbortError")
-									}
-
-									if (currentBatchBlocks.length >= this.batchSegmentThreshold) {
-										// Wait if we've reached the maximum pending batches
-										while (pendingBatchCount >= MAX_PENDING_BATCHES) {
-											if (signal?.aborted) {
-												throw new DOMException("Indexing aborted", "AbortError")
-											}
-											await Promise.race(activeBatchPromises)
-										}
-
-										// Copy current batch data and clear accumulators
-										const batchBlocks = [...currentBatchBlocks]
-										const batchTexts = [...currentBatchTexts]
-										const batchFileInfos = [...currentBatchFileInfos]
-										currentBatchBlocks = []
-										currentBatchTexts = []
-										currentBatchFileInfos = []
-
-										// Increment pending batch count
-										pendingBatchCount++
-
-										// Queue batch processing
-										const batchPromise = batchLimiter(() =>
-											this.processBatch(
-												batchBlocks,
-												batchTexts,
-												batchFileInfos,
-												scanWorkspace,
-												onError,
-												onBlocksIndexed,
-											),
-										)
-										activeBatchPromises.add(batchPromise)
-
-										// Clean up completed promises to prevent memory accumulation
-										const cleanupBatch = () => {
-											activeBatchPromises.delete(batchPromise)
-											pendingBatchCount--
-										}
-										void batchPromise.then(cleanupBatch, cleanupBatch)
-									}
-								} finally {
-									release()
-								}
-							}
-						}
-
-						// Add file info once per file (outside the block loop)
-						if (addedBlocksFromFile) {
-							const release = await mutex.acquire()
-							try {
-								totalBlockCount += fileBlockCount
-								currentBatchFileInfos.push({
-									filePath,
-									fileHash: currentFileHash,
-									isNew: isNewFile,
-								})
-							} finally {
-								release()
-							}
-						}
-					} else {
-						// Only update hash if not being processed in a batch
-						await this.cacheManager.updateHash(filePath, currentFileHash)
+					const content = Buffer.from(await vscode.workspace.fs.readFile(vscode.Uri.file(filePath))).toString(
+						"utf8",
+					)
+					if (signal?.aborted) return
+					const hash = createHash("sha256").update(content).digest("hex")
+					if (this.cacheManager.getHash(filePath) === hash) {
+						skippedCount++
+						return
 					}
+					const parsed = await this.codeParser.parseFile(filePath, { content, fileHash: hash })
+					if (signal?.aborted) return
+					const blocks = parsed.filter((block) => block.content.trim())
+					file = { path: filePath, hash, blocks }
 				} catch (error) {
-					// Re-throw AbortError — it's not a file processing error, just a user-initiated stop
-					if (error instanceof DOMException && error.name === "AbortError") {
-						throw error
-					}
-					console.error(`Error processing file ${filePath} in workspace ${scanWorkspace}:`, error)
-					TelemetryService.instance.captureEvent(TelemetryEventName.CODE_INDEX_ERROR, {
-						error: sanitizeErrorMessage(error instanceof Error ? error.message : String(error)),
-						stack: error instanceof Error ? sanitizeErrorMessage(error.stack || "") : undefined,
-						location: "scanDirectory:processFile",
-					})
-					if (onError) {
-						onError(
-							error instanceof Error
-								? new Error(`${error.message} (Workspace: ${scanWorkspace}, File: ${filePath})`)
-								: new Error(
-										t("embeddings:scanner.unknownErrorProcessingFile", { filePath }) +
-											` (Workspace: ${scanWorkspace})`,
-									),
-						)
-					}
+					if (signal?.aborted) return
+					console.error("Error scanning file:", error)
+					const detail = error instanceof Error ? error.message : String(error)
+					onError?.(new Error(`Cannot index file ${filePath}: ${detail}`, { cause: error }))
+					return
 				}
+				totalBlockCount += file.blocks.length
+				onFileParsed?.(file.blocks.length)
+				processedCount++
+				await enqueue(file)
 			}),
 		)
-
-		// Wait for all parsing to complete
-		await Promise.all(parsePromises)
-
-		// Check abort signal before processing remaining batch
-		if (signal?.aborted) {
-			return {
-				stats: {
-					processed: processedCount,
-					skipped: skippedCount,
-				},
-				totalBlockCount,
-			}
-		}
-
-		// Process any remaining items in batch
-		if (currentBatchBlocks.length > 0) {
-			const release = await mutex.acquire()
-			try {
-				// Copy current batch data and clear accumulators
-				const batchBlocks = [...currentBatchBlocks]
-				const batchTexts = [...currentBatchTexts]
-				const batchFileInfos = [...currentBatchFileInfos]
-				currentBatchBlocks = []
-				currentBatchTexts = []
-				currentBatchFileInfos = []
-
-				// Increment pending batch count for final batch
-				pendingBatchCount++
-
-				// Queue final batch processing
-				const batchPromise = batchLimiter(() =>
-					this.processBatch(batchBlocks, batchTexts, batchFileInfos, scanWorkspace, onError, onBlocksIndexed),
-				)
-				activeBatchPromises.add(batchPromise)
-
-				// Clean up completed promises to prevent memory accumulation
-				const cleanupBatch = () => {
-					activeBatchPromises.delete(batchPromise)
-					pendingBatchCount--
-				}
-				void batchPromise.then(cleanupBatch, cleanupBatch)
-			} finally {
-				release()
-			}
-		}
-
-		// Wait for all batch processing to complete
-		await Promise.all(activeBatchPromises)
-
-		if (signal?.aborted) {
-			return {
-				stats: {
-					processed: processedCount,
-					skipped: skippedCount,
-				},
-				totalBlockCount,
-			}
+		// Even a rejected callback must wait for every parser and dispatched write to settle.
+		const parsed = await Promise.allSettled(parses)
+		const dispatch = parsed.every((result) => result.status === "fulfilled") ? [enqueue()] : []
+		const finalBatch = await Promise.allSettled(dispatch)
+		const written = await Promise.allSettled(pending)
+		for (const result of [...parsed, ...finalBatch, ...written]) {
+			if (result.status === "rejected") throw result.reason
 		}
 
 		// Handle deleted files
@@ -393,132 +252,62 @@ export class DirectoryScanner implements IDirectoryScanner {
 	}
 
 	private async processBatch(
-		batchBlocks: CodeBlock[],
-		batchTexts: string[],
-		batchFileInfos: { filePath: string; fileHash: string; isNew: boolean }[],
-		scanWorkspace: string,
+		files: ScannedFile[],
+		workspace: string,
+		signal?: AbortSignal,
 		onError?: (error: Error) => void,
 		onBlocksIndexed?: (indexedCount: number) => void,
 	): Promise<void> {
-		if (batchBlocks.length === 0) return
-
-		let attempts = 0
-		let success = false
-		let lastError: Error | null = null
-
-		while (attempts < MAX_BATCH_RETRIES && !success) {
-			attempts++
-			try {
-				// --- Deletion Step ---
-				const uniqueFilePaths = [
-					...new Set(
-						batchFileInfos
-							.filter((info) => !info.isNew) // Only modified files (not new)
-							.map((info) => info.filePath),
-					),
-				]
-				if (uniqueFilePaths.length > 0) {
-					try {
-						await this.qdrantClient.deletePointsByMultipleFilePaths(uniqueFilePaths)
-					} catch (deleteError: any) {
-						const errorStatus =
-							deleteError?.status || deleteError?.response?.status || deleteError?.statusCode
-						const errorMessage = deleteError instanceof Error ? deleteError.message : String(deleteError)
-
-						console.error(
-							`[DirectoryScanner] Failed to delete points for ${uniqueFilePaths.length} files before upsert in workspace ${scanWorkspace}:`,
-							deleteError,
-						)
-
-						TelemetryService.instance.captureEvent(TelemetryEventName.CODE_INDEX_ERROR, {
-							error: sanitizeErrorMessage(errorMessage),
-							stack:
-								deleteError instanceof Error
-									? sanitizeErrorMessage(deleteError.stack || "")
-									: undefined,
-							location: "processBatch:deletePointsByMultipleFilePaths",
-							fileCount: uniqueFilePaths.length,
-							errorStatus: errorStatus,
-						})
-
-						// Re-throw with workspace context
-						throw new Error(
-							`Failed to delete points for ${uniqueFilePaths.length} files. Workspace: ${scanWorkspace}. ${errorMessage}`,
-							{ cause: deleteError },
-						)
-					}
-				}
-				// --- End Deletion Step ---
-
-				// Create embeddings for batch
-				const { embeddings } = await this.embedder.createEmbeddings(batchTexts)
-
-				// Prepare points for Qdrant
-				const points = batchBlocks.map((block, index) => {
-					const normalizedAbsolutePath = generateNormalizedAbsolutePath(block.file_path, scanWorkspace)
-
-					// Use segmentHash for unique ID generation to handle multiple segments from same line
-					const pointId = uuidv5(block.segmentHash, QDRANT_CODE_BLOCK_NAMESPACE)
-
-					return {
-						id: pointId,
-						vector: embeddings[index],
-						payload: {
-							filePath: generateRelativeFilePath(normalizedAbsolutePath, scanWorkspace),
-							codeChunk: block.content,
-							startLine: block.start_line,
-							endLine: block.end_line,
-							segmentHash: block.segmentHash,
-						},
-					}
-				})
-
-				// Upsert points to Qdrant
-				await this.qdrantClient.upsertPoints(points)
-				onBlocksIndexed?.(batchBlocks.length)
-
-				// Update hashes for successfully processed files in this batch
-				for (const fileInfo of batchFileInfos) {
-					await this.cacheManager.updateHash(fileInfo.filePath, fileInfo.fileHash)
-				}
-				success = true
-			} catch (error) {
-				lastError = error as Error
-				console.error(
-					`[DirectoryScanner] Error processing batch (attempt ${attempts}) in workspace ${scanWorkspace}:`,
-					error,
-				)
-				TelemetryService.instance.captureEvent(TelemetryEventName.CODE_INDEX_ERROR, {
-					error: sanitizeErrorMessage(error instanceof Error ? error.message : String(error)),
-					stack: error instanceof Error ? sanitizeErrorMessage(error.stack || "") : undefined,
-					location: "processBatch:retry",
-					attemptNumber: attempts,
-					batchSize: batchBlocks.length,
-				})
-
-				if (attempts < MAX_BATCH_RETRIES) {
-					const delay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempts - 1)
-					await new Promise((resolve) => setTimeout(resolve, delay))
-				}
-			}
+		if (!this.embedder || !this.qdrantClient) {
+			if (!signal?.aborted) for (const file of files) this.cacheManager.updateHash(file.path, file.hash)
+			return
 		}
-
-		if (!success && lastError) {
-			console.error(`[DirectoryScanner] Failed to process batch after ${MAX_BATCH_RETRIES} attempts`)
-			if (onError) {
-				// Preserve the original error message from embedders which now have detailed i18n messages
-				const errorMessage = lastError.message || "Unknown error"
-
-				// For other errors, provide context
-				onError(
-					new Error(
-						t("embeddings:scanner.failedToProcessBatchWithError", {
-							maxRetries: MAX_BATCH_RETRIES,
-							errorMessage,
-						}),
-					),
-				)
+		const blocks = files.flatMap((file) => file.blocks)
+		for (let attempt = 1; attempt <= MAX_BATCH_RETRIES && !signal?.aborted; attempt++) {
+			try {
+				const previous = files.filter((file) => this.cacheManager.getHash(file.path) !== undefined)
+				for (const file of files) this.cacheManager.updateHash(file.path, PENDING_INDEX_HASH)
+				if (previous.length)
+					await this.qdrantClient.deletePointsByMultipleFilePaths(previous.map((file) => file.path))
+				for (let start = 0; start < blocks.length; start += this.batchSegmentThreshold) {
+					if (signal?.aborted) return
+					const chunk = blocks.slice(start, start + this.batchSegmentThreshold)
+					const { embeddings } = await this.embedder.createEmbeddings(
+						chunk.map((block) => block.content.trim()),
+					)
+					if (signal?.aborted) return
+					await this.qdrantClient.upsertPoints(
+						chunk.map((block, index) => ({
+							id: uuidv5(block.segmentHash, QDRANT_CODE_BLOCK_NAMESPACE),
+							vector: embeddings[index],
+							payload: {
+								filePath: generateRelativeFilePath(
+									generateNormalizedAbsolutePath(block.file_path, workspace),
+									workspace,
+								),
+								codeChunk: block.content,
+								startLine: block.start_line,
+								endLine: block.end_line,
+								segmentHash: block.segmentHash,
+							},
+						})),
+					)
+				}
+			} catch (error) {
+				if (signal?.aborted) return
+				console.error(`Error indexing batch (attempt ${attempt}):`, error)
+				if (attempt < MAX_BATCH_RETRIES) {
+					await new Promise<void>((resolve) =>
+						setTimeout(resolve, INITIAL_RETRY_DELAY_MS * 2 ** (attempt - 1)),
+					)
+					continue
+				}
+				onError?.(error instanceof Error ? error : new Error(String(error)))
+				return
 			}
+			for (const file of files) this.cacheManager.updateHash(file.path, file.hash)
+			if (blocks.length) onBlocksIndexed?.(blocks.length)
+			return
 		}
 	}
 }

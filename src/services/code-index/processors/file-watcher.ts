@@ -5,6 +5,7 @@ import {
 	INITIAL_RETRY_DELAY_MS,
 	CIRCUIT_BREAKER_BATCH_THRESHOLD,
 } from "../constants"
+import { runIndexWrite } from "../index-writer"
 import { RooIgnoreController } from "../../../core/ignore/RooIgnoreController"
 import { Ignore } from "ignore"
 import { scannerExtensions } from "../shared/supported-extensions"
@@ -18,7 +19,7 @@ import {
 } from "../interfaces"
 import { codeParser } from "./parser"
 import { FilePreparation } from "./file-preparation"
-import { CacheManager } from "../cache-manager"
+import { CacheManager, PENDING_INDEX_HASH } from "../cache-manager"
 import { TelemetryService } from "@roo-code/telemetry"
 import { TelemetryEventName } from "@roo-code/types"
 import { sanitizeErrorMessage } from "../shared/validation-helpers"
@@ -232,21 +233,21 @@ export class FileWatcher implements IFileWatcher {
 	 * Triggers processing of accumulated events
 	 */
 	private async triggerBatchProcessing(): Promise<void> {
-		if (this.watcherLifetime.signal.aborted) return
 		if (this.circuitBreakerOpen) {
+			// A debounce timer scheduled before the breaker opened must not flush
+			// the events it captured.
 			this.accumulatedEvents.clear()
 			return
 		}
-		const ready = new Map<string, { uri: vscode.Uri; type: "create" | "change" | "delete" }>()
-		for (const [file, event] of this.accumulatedEvents) {
-			if (event.type !== "delete" && this.ignoreController.hasUnloadedRulesForDirectory(file)) continue
-			ready.set(file, event)
-			this.accumulatedEvents.delete(file)
+		if (this.accumulatedEvents.size === 0) {
+			return
 		}
-		if (this.accumulatedEvents.size) this.scheduleBatchProcessing()
-		if (!ready.size) return
-		this._onDidStartBatchProcessing.fire([...ready.keys()])
-		await this.processBatch(ready)
+
+		try {
+			await this.processBatch(this.accumulatedEvents)
+		} catch (error) {
+			console.error("File watcher batch could not finish:", error)
+		}
 	}
 
 	/**
@@ -254,17 +255,18 @@ export class FileWatcher implements IFileWatcher {
 	 * @param eventsToProcess Map of events to process
 	 */
 	private async _handleBatchDeletions(
+		signal: AbortSignal,
 		batchResults: FileProcessingResult[],
 		processedCountInBatch: number,
 		totalFilesInBatch: number,
 		pathsToExplicitlyDelete: string[],
 		filesToUpsertDetails: Array<{ path: string; uri: vscode.Uri; originalType: "create" | "change" }>,
-	): Promise<{ overallBatchError?: Error; clearedPaths: Set<string>; processedCount: number }> {
+	): Promise<{ overallBatchError?: Error; processedCount: number }> {
 		let overallBatchError: Error | undefined
 		const allPathsToClearFromDB = new Set<string>(pathsToExplicitlyDelete)
 
 		for (const fileDetail of filesToUpsertDetails) {
-			if (fileDetail.originalType === "change") {
+			if (fileDetail.originalType === "change" || this.cacheManager.getHash(fileDetail.path) !== undefined) {
 				allPathsToClearFromDB.add(fileDetail.path)
 			}
 		}
@@ -272,9 +274,11 @@ export class FileWatcher implements IFileWatcher {
 		if (allPathsToClearFromDB.size > 0 && this.vectorStore) {
 			try {
 				await this.vectorStore.deletePointsByMultipleFilePaths(Array.from(allPathsToClearFromDB))
+				// These hashes no longer represent indexed files, even if the batch was stopped.
+				for (const path of allPathsToClearFromDB) this.cacheManager.deleteHash(path)
+				if (signal.aborted) return { processedCount: processedCountInBatch }
 
 				for (const path of pathsToExplicitlyDelete) {
-					this.cacheManager.deleteHash(path)
 					batchResults.push({ path, status: "success" })
 					processedCountInBatch++
 					this._onBatchProgressUpdate.fire({
@@ -284,6 +288,7 @@ export class FileWatcher implements IFileWatcher {
 					})
 				}
 			} catch (error: any) {
+				if (signal.aborted) return { processedCount: processedCountInBatch }
 				const errorStatus = error?.status || error?.response?.status || error?.statusCode
 				const errorMessage = error instanceof Error ? error.message : String(error)
 
@@ -309,10 +314,11 @@ export class FileWatcher implements IFileWatcher {
 			}
 		}
 
-		return { overallBatchError, clearedPaths: allPathsToClearFromDB, processedCount: processedCountInBatch }
+		return { overallBatchError, processedCount: processedCountInBatch }
 	}
 
 	private async _processFilesAndPrepareUpserts(
+		signal: AbortSignal,
 		filesToUpsertDetails: ReadonlyArray<{ path: string; uri: vscode.Uri; originalType: "create" | "change" }>,
 		batchResults: FileProcessingResult[],
 		processedCountInBatch: number,
@@ -329,6 +335,7 @@ export class FileWatcher implements IFileWatcher {
 		const successfullyProcessedForUpsert: Array<{ path: string; newHash?: string }> = []
 
 		for (let i = 0; i < filesToUpsertDetails.length; i += this.FILE_PROCESSING_CONCURRENCY_LIMIT) {
+			if (signal.aborted) break
 			const chunkToProcess = filesToUpsertDetails.slice(i, i + this.FILE_PROCESSING_CONCURRENCY_LIMIT)
 
 			const chunkProcessingPromises = chunkToProcess.map(async (fileDetail) => {
@@ -338,7 +345,7 @@ export class FileWatcher implements IFileWatcher {
 					currentFile: fileDetail.path,
 				})
 				try {
-					const result = await this.processFile(fileDetail.path)
+					const result = await this.processFile(fileDetail.path, signal)
 					return { path: fileDetail.path, result: result, error: undefined }
 				} catch (e) {
 					const error = e as Error
@@ -348,6 +355,7 @@ export class FileWatcher implements IFileWatcher {
 			})
 
 			const settledChunkResults = await Promise.allSettled(chunkProcessingPromises)
+			if (signal.aborted) break
 
 			for (const settledResult of settledChunkResults) {
 				let resultPath: string | undefined
@@ -416,6 +424,7 @@ export class FileWatcher implements IFileWatcher {
 	}
 
 	private async _executeBatchUpsertOperations(
+		signal: AbortSignal,
 		pointsForBatchUpsert: PointStruct[],
 		successfullyProcessedForUpsert: Array<{ path: string; newHash?: string }>,
 		batchResults: FileProcessingResult[],
@@ -423,16 +432,21 @@ export class FileWatcher implements IFileWatcher {
 	): Promise<Error | undefined> {
 		if (pointsForBatchUpsert.length > 0 && this.vectorStore && !overallBatchError) {
 			try {
+				if (signal.aborted) return overallBatchError
+				for (const { path } of successfullyProcessedForUpsert)
+					this.cacheManager.updateHash(path, PENDING_INDEX_HASH)
 				for (let i = 0; i < pointsForBatchUpsert.length; i += this.batchSegmentThreshold) {
 					const batch = pointsForBatchUpsert.slice(i, i + this.batchSegmentThreshold)
 					let retryCount = 0
 					let upsertError: Error | undefined
 
 					while (retryCount < MAX_BATCH_RETRIES) {
+						if (signal.aborted) return overallBatchError
 						try {
 							await this.vectorStore.upsertPoints(batch)
 							break
 						} catch (error) {
+							if (signal.aborted) return overallBatchError
 							upsertError = error as Error
 							retryCount++
 							if (retryCount === MAX_BATCH_RETRIES) {
@@ -486,8 +500,33 @@ export class FileWatcher implements IFileWatcher {
 	private async processBatch(
 		eventsToProcess: Map<string, { uri: vscode.Uri; type: "create" | "change" | "delete" }>,
 	): Promise<void> {
+		const { signal } = this.watcherLifetime
+		await runIndexWrite(this.cacheManager, async () => {
+			if (signal.aborted || this.circuitBreakerOpen) return
+			const ready = new Map<string, { uri: vscode.Uri; type: "create" | "change" | "delete" }>()
+			for (const [file, event] of eventsToProcess) {
+				if (event.type !== "delete" && this.ignoreController.hasUnloadedRulesForDirectory(file)) continue
+				ready.set(file, event)
+				eventsToProcess.delete(file)
+			}
+			if (eventsToProcess.size && eventsToProcess === this.accumulatedEvents) this.scheduleBatchProcessing()
+			if (!ready.size) return
+			this._onDidStartBatchProcessing.fire([...ready.keys()])
+			try {
+				await this.processActiveBatch(ready, signal)
+			} finally {
+				if (signal.aborted) await this.cacheManager.flush()
+			}
+		})
+	}
+
+	private async processActiveBatch(
+		eventsToProcess: Map<string, { uri: vscode.Uri; type: "create" | "change" | "delete" }>,
+		signal: AbortSignal,
+	): Promise<void> {
 		const batchResults: FileProcessingResult[] = []
 		let processedCountInBatch = 0
+		if (signal.aborted) return
 		const totalFilesInBatch = eventsToProcess.size
 		let overallBatchError: Error | undefined
 
@@ -516,12 +555,14 @@ export class FileWatcher implements IFileWatcher {
 
 		// Phase 1: Handle deletions
 		const { overallBatchError: deletionError, processedCount: deletionCount } = await this._handleBatchDeletions(
+			signal,
 			batchResults,
 			processedCountInBatch,
 			totalFilesInBatch,
 			pathsToExplicitlyDelete,
 			filesToUpsertDetails,
 		)
+		if (signal.aborted) return
 		overallBatchError = deletionError
 		processedCountInBatch = deletionCount
 
@@ -532,21 +573,26 @@ export class FileWatcher implements IFileWatcher {
 			successfullyProcessedForUpsert,
 			processedCount: upsertCount,
 		} = await this._processFilesAndPrepareUpserts(
+			signal,
 			filesToUpsertDetails,
 			batchResults,
 			processedCountInBatch,
 			totalFilesInBatch,
 			pathsToExplicitlyDelete,
 		)
+		if (signal.aborted) return
 		processedCountInBatch = upsertCount
 
 		// Phase 3: Execute batch upsert
 		overallBatchError = await this._executeBatchUpsertOperations(
+			signal,
 			pointsForBatchUpsert,
 			successfullyProcessedForUpsert,
 			batchResults,
 			overallBatchError,
 		)
+
+		if (signal.aborted) return
 
 		// A single rejected input does not establish an embedding service failure.
 		// Storage failures count at any batch size. File read and parse errors stay local.
@@ -599,7 +645,7 @@ export class FileWatcher implements IFileWatcher {
 	 * @param filePath Path to the file to process
 	 * @returns Promise resolving to processing result
 	 */
-	async processFile(filePath: string): Promise<FileProcessingResult> {
-		return this.filePreparation.prepareFile(filePath)
+	async processFile(filePath: string, signal = this.watcherLifetime.signal): Promise<FileProcessingResult> {
+		return this.filePreparation.prepareFile(filePath, signal)
 	}
 }

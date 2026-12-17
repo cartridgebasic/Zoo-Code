@@ -1,3 +1,4 @@
+import { runIndexWrite } from "../../index-writer"
 import { deferred } from "../../../../test-utils/deferred"
 import { RooIgnoreController } from "../../../../core/ignore/RooIgnoreController"
 // npx vitest services/code-index/processors/__tests__/scanner.spec.ts
@@ -353,6 +354,60 @@ describe("DirectoryScanner", () => {
 			expect(mockVectorStore.upsertPoints).toHaveBeenCalledTimes(1)
 		})
 
+		it.each([false, true])(
+			"holds the writer through a dispatched upsert during cancellation (failure: %s)",
+			async (fails) => {
+				const { listFiles } = await import("../../../glob/list-files")
+				const file = "test/partial.js"
+				vi.mocked(listFiles).mockResolvedValueOnce([[file], false])
+				mockCodeParser.parseFile.mockResolvedValue(
+					[1, 2].map((line) => ({
+						file_path: file,
+						content: "code",
+						start_line: line,
+						end_line: line,
+						segmentHash: `segment-${line}`,
+					})),
+				)
+				const limited = new DirectoryScanner(
+					mockEmbedder,
+					mockVectorStore,
+					mockCodeParser,
+					mockCacheManager,
+					mockIgnoreInstance,
+					1,
+				)
+				const started = deferred<void>()
+				const write = deferred<void>()
+				mockVectorStore.upsertPoints.mockImplementationOnce(() => {
+					started.resolve()
+					return write.promise
+				})
+				const stop = new AbortController()
+				const scan = runIndexWrite(mockCacheManager, () =>
+					limited.scanDirectory("/test", undefined, undefined, undefined, stop.signal),
+				)
+				await started.promise
+				stop.abort()
+				const replacement = vi.fn().mockResolvedValue(undefined)
+				const waiting = runIndexWrite(mockCacheManager, replacement)
+				await new Promise<void>((resolve) => setImmediate(resolve))
+				expect(replacement).not.toHaveBeenCalled()
+				if (fails) write.reject(new Error("storage failed"))
+				else write.resolve()
+				await Promise.all([scan, waiting])
+				expect(replacement).toHaveBeenCalledOnce()
+				expect(mockVectorStore.upsertPoints).toHaveBeenCalledOnce()
+				expect(mockCacheManager.updateHash).toHaveBeenCalledExactlyOnceWith(file, "")
+				// A later complete scan can remove points left by a partial write.
+				vi.mocked(listFiles).mockResolvedValueOnce([[], false])
+				mockCacheManager.getAllHashes.mockReturnValue({ [file]: "" })
+				await limited.scanDirectory("/test")
+				expect(mockVectorStore.deletePointsByFilePath).toHaveBeenCalledExactlyOnceWith(file)
+				expect(mockCacheManager.deleteHash).toHaveBeenCalledExactlyOnceWith(file)
+			},
+		)
+
 		it("should delete points for removed files", async () => {
 			;(mockCacheManager.getAllHashes as any).mockReturnValue({ "old/file.js": "old-hash" })
 
@@ -570,10 +625,9 @@ describe("DirectoryScanner", () => {
 				return mockBlocks
 			})
 
-			// AbortError should propagate up (the orchestrator handles it in its catch block)
-			await expect(
-				scanner.scanDirectory("/test", undefined, undefined, undefined, controller.signal),
-			).rejects.toThrow("Indexing aborted")
+			await scanner.scanDirectory("/test", undefined, undefined, undefined, controller.signal)
+			expect(mockVectorStore.upsertPoints).not.toHaveBeenCalled()
+			expect(mockCacheManager.updateHash).not.toHaveBeenCalled()
 		})
 
 		it("should not process deleted files when signal is aborted", async () => {

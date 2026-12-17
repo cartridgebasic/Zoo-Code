@@ -27,6 +27,8 @@ export class SembleProvider implements ISembleProvider {
 	private readonly config: SembleConfig
 	private readonly stateManager: CodeIndexStateManager
 	private readonly context: vscode.ExtensionContext
+	private readonly isCurrent: () => boolean
+	private disposed = false
 
 	private _state: IndexingState = "Standby"
 	private _isInitialized = false
@@ -36,11 +38,12 @@ export class SembleProvider implements ISembleProvider {
 		workspacePath: string,
 		context: vscode.ExtensionContext,
 		stateManager: CodeIndexStateManager,
-		options?: { topK?: number; content?: SembleContentType },
+		options?: { topK?: number; content?: SembleContentType; isCurrent?: () => boolean },
 	) {
 		this.workspacePath = workspacePath
 		this.context = context
 		this.stateManager = stateManager
+		this.isCurrent = () => !this.disposed && (options?.isCurrent?.() ?? true)
 
 		this.config = {
 			topK: options?.topK ?? SEMBLE_DEFAULTS.DEFAULT_TOP_K,
@@ -57,7 +60,7 @@ export class SembleProvider implements ISembleProvider {
 	 * Uses an _initPromise to prevent concurrent initialization races.
 	 */
 	async initialize(): Promise<void> {
-		if (this._isInitialized) {
+		if (!this.isCurrent() || this._isInitialized) {
 			return
 		}
 
@@ -94,11 +97,13 @@ export class SembleProvider implements ISembleProvider {
 			this.stateManager.setSystemState("Indexing", t("embeddings:semble.downloadingBinary"))
 			const storageDir = this.context.globalStorageUri.fsPath
 			const binaryPath = await downloadSemble(storageDir)
+			if (!this.isCurrent()) return
 			if (!binaryPath) {
 				throw new Error("Download returned no path")
 			}
 			this.cli = new SembleCLI(binaryPath)
 		} catch (error: any) {
+			if (!this.isCurrent()) return
 			this._state = "Error"
 			this.stateManager.setSystemState(
 				"Error",
@@ -110,6 +115,7 @@ export class SembleProvider implements ISembleProvider {
 
 		// Verify the binary works
 		const checkResult = await this.cli.checkInstalled()
+		if (!this.isCurrent()) return
 
 		if (!checkResult.installed) {
 			const errorMsg = checkResult.error || "Semble binary is not functional"
@@ -139,9 +145,7 @@ export class SembleProvider implements ISembleProvider {
 			await this.initialize()
 		}
 
-		if (this._state === "Error") {
-			return
-		}
+		if (!this.isCurrent() || this._state === "Error") return
 
 		// Semble indexes on-the-fly — no separate indexing step needed.
 		// Mark as indexed/ready.
@@ -233,6 +237,7 @@ export class SembleProvider implements ISembleProvider {
 	 * Disposes resources.
 	 */
 	dispose(): void {
+		this.disposed = true
 		this._isInitialized = false
 	}
 

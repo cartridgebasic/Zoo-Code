@@ -3958,13 +3958,12 @@ export const webviewMessageHandler = async (
 				await scope.codeIndexManager.clearIndexData()
 				await provider.postMessageToWebview({ type: "indexCleared", values: { success: true } })
 			} catch (error) {
-				provider.log(`Error clearing index data: ${error instanceof Error ? error.message : String(error)}`)
+				const message = error instanceof Error ? error.message : String(error)
+				provider.log(`Error clearing index data: ${message}`)
+				void vscode.window.showErrorMessage("Could not clear the code index. Retry from the code index panel.")
 				await provider.postMessageToWebview({
 					type: "indexCleared",
-					values: {
-						success: false,
-						error: error instanceof Error ? error.message : String(error),
-					},
+					values: { success: false, error: message },
 				})
 			}
 			break

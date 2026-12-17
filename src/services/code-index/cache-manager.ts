@@ -2,9 +2,13 @@ import * as vscode from "vscode"
 import { createHash } from "crypto"
 import { ICacheManager } from "./interfaces/cache"
 import debounce from "lodash.debounce"
+import { Mutex } from "async-mutex"
 import { safeWriteJson } from "../../utils/safeWriteJson"
 import { TelemetryService } from "@roo-code/telemetry"
 import { TelemetryEventName } from "@roo-code/types"
+
+// An incomplete write still needs cleanup, including when its source file is gone.
+export const PENDING_INDEX_HASH = ""
 
 /**
  * Manages the cache for code indexing
@@ -12,7 +16,8 @@ import { TelemetryEventName } from "@roo-code/types"
 export class CacheManager implements ICacheManager {
 	private cachePath: vscode.Uri
 	private fileHashes: Record<string, string> = {}
-	private _debouncedSaveCache: () => void
+	private _debouncedSaveCache: (() => void) & { cancel(): void }
+	private readonly diskWrites = new Mutex()
 
 	/**
 	 * Creates a new cache manager
@@ -24,8 +29,8 @@ export class CacheManager implements ICacheManager {
 			context.globalStorageUri,
 			`roo-index-cache-${createHash("sha256").update(workspacePath).digest("hex")}.json`,
 		)
-		this._debouncedSaveCache = debounce(async () => {
-			await this._performSave()
+		this._debouncedSaveCache = debounce(() => {
+			void this._performSave().catch((error: unknown) => console.error("Failed to save index cache:", error))
 		}, 1500)
 	}
 
@@ -49,34 +54,17 @@ export class CacheManager implements ICacheManager {
 	/**
 	 * Saves the cache to disk
 	 */
-	private async _performSave(): Promise<void> {
-		try {
-			await safeWriteJson(this.cachePath.fsPath, this.fileHashes)
-		} catch (error) {
-			console.error("Failed to save cache:", error)
-			TelemetryService.instance.captureEvent(TelemetryEventName.CODE_INDEX_ERROR, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-				location: "_performSave",
-			})
-		}
+	private _performSave(): Promise<void> {
+		return this.diskWrites.runExclusive(() => safeWriteJson(this.cachePath.fsPath, { ...this.fileHashes }))
 	}
 
 	/**
 	 * Clears the cache file by writing an empty object to it
 	 */
 	async clearCacheFile(): Promise<void> {
-		try {
-			await safeWriteJson(this.cachePath.fsPath, {})
-			this.fileHashes = {}
-		} catch (error) {
-			console.error("Failed to clear cache file:", error, this.cachePath)
-			TelemetryService.instance.captureEvent(TelemetryEventName.CODE_INDEX_ERROR, {
-				error: error instanceof Error ? error.message : String(error),
-				stack: error instanceof Error ? error.stack : undefined,
-				location: "clearCacheFile",
-			})
-		}
+		// The collection is already empty. Invalidate memory even if persistence fails.
+		this.fileHashes = {}
+		await this.flush()
 	}
 
 	/**
@@ -111,6 +99,7 @@ export class CacheManager implements ICacheManager {
 	 * Flushes any pending debounced cache writes to disk immediately.
 	 */
 	async flush(): Promise<void> {
+		this._debouncedSaveCache.cancel()
 		await this._performSave()
 	}
 

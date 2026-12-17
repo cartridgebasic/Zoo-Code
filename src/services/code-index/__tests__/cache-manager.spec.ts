@@ -1,7 +1,7 @@
 import type { Mock } from "vitest"
 import * as vscode from "vscode"
 import { createHash } from "crypto"
-import debounce from "lodash.debounce"
+import { deferred } from "../../../test-utils/deferred"
 import { CacheManager } from "../cache-manager"
 
 import { clearAllMocks } from "../../../test-utils/reset"
@@ -28,13 +28,6 @@ vitest.mock("vscode", () => ({
 	},
 }))
 
-// Mock debounce to execute immediately
-vitest.mock("lodash.debounce", () => ({
-	default: vitest.fn(function (fn) {
-		return fn
-	}),
-}))
-
 // Mock TelemetryService
 vitest.mock("@roo-code/telemetry", () => ({
 	TelemetryService: {
@@ -53,6 +46,8 @@ describe("CacheManager", () => {
 	beforeEach(() => {
 		// Reset all mocks
 		clearAllMocks()
+		vi.useFakeTimers()
+		vi.mocked(safeWriteJson).mockReset().mockResolvedValue(undefined)
 
 		// Mock context
 		mockWorkspacePath = "/mock/workspace"
@@ -68,6 +63,8 @@ describe("CacheManager", () => {
 		cacheManager = new CacheManager(mockContext, mockWorkspacePath)
 	})
 
+	afterEach(() => vi.useRealTimers())
+
 	describe("constructor", () => {
 		it("should correctly set up cachePath using Uri.joinPath and crypto.createHash", () => {
 			const expectedHash = createHash("sha256").update(mockWorkspacePath).digest("hex")
@@ -76,10 +73,6 @@ describe("CacheManager", () => {
 				mockContext.globalStorageUri,
 				`roo-index-cache-${expectedHash}.json`,
 			)
-		})
-
-		it("should set up debounced save function", () => {
-			expect(debounce).toHaveBeenCalledWith(expect.any(Function), 1500)
 		})
 	})
 
@@ -105,17 +98,19 @@ describe("CacheManager", () => {
 	})
 
 	describe("hash management", () => {
-		it("should update hash and trigger save", () => {
+		it("should update hash and trigger save", async () => {
 			const filePath = "test.ts"
 			const hash = "testhash"
 
 			cacheManager.updateHash(filePath, hash)
 
 			expect(cacheManager.getHash(filePath)).toBe(hash)
-			expect(safeWriteJson).toHaveBeenCalled()
+			expect(safeWriteJson).not.toHaveBeenCalled()
+			await vi.advanceTimersByTimeAsync(1500)
+			expect(safeWriteJson).toHaveBeenCalledExactlyOnceWith(mockCachePath.fsPath, { [filePath]: hash })
 		})
 
-		it("should delete hash and trigger save", () => {
+		it("should delete hash and trigger save", async () => {
 			const filePath = "test.ts"
 			const hash = "testhash"
 
@@ -123,7 +118,8 @@ describe("CacheManager", () => {
 			cacheManager.deleteHash(filePath)
 
 			expect(cacheManager.getHash(filePath)).toBeUndefined()
-			expect(safeWriteJson).toHaveBeenCalled()
+			await vi.advanceTimersByTimeAsync(1500)
+			expect(safeWriteJson).toHaveBeenCalledExactlyOnceWith(mockCachePath.fsPath, {})
 		})
 
 		it("should return shallow copy of hashes", () => {
@@ -148,6 +144,7 @@ describe("CacheManager", () => {
 
 			cacheManager.updateHash(filePath, hash)
 
+			await vi.advanceTimersByTimeAsync(1500)
 			expect(safeWriteJson).toHaveBeenCalledWith(mockCachePath.fsPath, expect.any(Object))
 
 			// Verify the saved data
@@ -162,9 +159,9 @@ describe("CacheManager", () => {
 			cacheManager.updateHash("test.ts", "hash")
 
 			// Wait for any pending promises
-			await new Promise((resolve) => setTimeout(resolve, 0))
+			await vi.advanceTimersByTimeAsync(1500)
 
-			expect(consoleErrorSpy).toHaveBeenCalledWith("Failed to save cache:", expect.any(Error))
+			expect(consoleErrorSpy).toHaveBeenCalledWith("Failed to save index cache:", expect.any(Error))
 
 			consoleErrorSpy.mockRestore()
 		})
@@ -184,19 +181,25 @@ describe("CacheManager", () => {
 			expect(cacheManager.getAllHashes()).toEqual({})
 		})
 
-		it("should handle clear errors gracefully", async () => {
-			const consoleErrorSpy = vitest.spyOn(console, "error").mockImplementation(function () {})
-			;(safeWriteJson as Mock).mockRejectedValue(new Error("Save failed"))
+		it("waits for a prior save before persisting the reset", async () => {
+			const save = deferred<void>()
+			vi.mocked(safeWriteJson).mockReturnValueOnce(save.promise)
+			cacheManager.updateHash("test.ts", "stale")
+			await vi.advanceTimersByTimeAsync(1500)
+			const clear = cacheManager.clearCacheFile()
+			expect(safeWriteJson).toHaveBeenCalledExactlyOnceWith(mockCachePath.fsPath, { "test.ts": "stale" })
+			save.resolve()
+			await clear
+			expect(safeWriteJson).toHaveBeenNthCalledWith(2, mockCachePath.fsPath, {})
+		})
 
-			await cacheManager.clearCacheFile()
-
-			expect(consoleErrorSpy).toHaveBeenCalledWith(
-				"Failed to clear cache file:",
-				expect.any(Error),
-				mockCachePath,
-			)
-
-			consoleErrorSpy.mockRestore()
+		it("invalidates stale hashes and reports disk failure so clear can be retried", async () => {
+			vi.mocked(safeWriteJson).mockRejectedValueOnce(new Error("Save failed")).mockResolvedValueOnce(undefined)
+			cacheManager.updateHash("test.ts", "obsolete hash")
+			await expect(cacheManager.clearCacheFile()).rejects.toThrow("Save failed")
+			expect(cacheManager.getAllHashes()).toEqual({})
+			await expect(cacheManager.clearCacheFile()).resolves.toBeUndefined()
+			expect(safeWriteJson).toHaveBeenLastCalledWith(mockCachePath.fsPath, {})
 		})
 	})
 })
